@@ -1,0 +1,6 @@
+{
+  "name": "Water Tank Monitor - IoT ESP32",
+  "description": "Aplicación móvil Android para monitoreo inteligente del nivel de agua en estanques y control automático de bomba con protección contra marcha en seco mediante ESP32 y Material Design 3.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

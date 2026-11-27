@@ -1,0 +1,9 @@
+{
+	"appId": "com.estanque.watertankmonitor",
+	"appName": "Water Tank Monitor",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "http",
+		"cleartext": true
+	}
+}
