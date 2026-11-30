@@ -41,8 +41,8 @@
 // =========================================================================
 
 // Red Wi-Fi local (OBLIGATORIO: banda 2.4 GHz; el ESP32 clásico no soporta 5 GHz)
-#define WIFI_SSID_STA         "Redmi 12 5G"
-#define WIFI_PASS_STA         "effc2006"
+#define WIFI_SSID_STA         "TU_RED_WIFI_2_4GHZ"
+#define WIFI_PASS_STA         "TU_CONTRASENA_WIFI"
 
 // Red Wi-Fi de respaldo (Modo Punto de Acceso AP si falla la conexión STA)
 #define WIFI_SSID_AP          "WaterTank-ESP32-AP"
@@ -50,7 +50,7 @@
 
 // Token de autenticación HTTP para comandos POST (/api/calibration, /api/led, /api/relay).
 // Debe coincidir exactamente con "Token API (ESP32)" en Ajustes de WaterTankMonitor.
-#define API_AUTH_TOKEN        "estanque_esp32_2026"
+#define API_AUTH_TOKEN        "CAMBIAR_POR_TOKEN_SECRETO_32_CHARS"
 
 // GPIO del LED integrado de la placa (por defecto LED_BUILTIN o GPIO 2)
 #ifdef LED_BUILTIN
