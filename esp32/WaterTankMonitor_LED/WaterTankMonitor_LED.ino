@@ -7,7 +7,7 @@
      - Placa: ESP32 Dev Module (ESP32 clásico)
      - Sensor Ultrasónico HC-SR04:
          * TRIG = GPIO 18 (salida)
-         * ECHO = GPIO 19 (entrada - OBLIGATORIO divisor resistivo 5V -> 3.3V)
+         * ECHO = GPIO 17 (entrada - OBLIGATORIO divisor resistivo 5V -> 3.3V)
          * VCC  = 5V
          * GND  = GND común
      - LED Integrado: GPIO 2 (o LED_BUILTIN) con PWM real (0% / 30% / 100%)
@@ -15,7 +15,7 @@
      - Relé Bomba: GPIO 26 (desactivado físicamente por seguridad hasta confirmación eléctrica)
 
    COMPATIBILIDAD:
-     - Entorno: Arduino IDE (archivo único, sin dependencias locales externas)
+     - Entorno: Arduino IDE (configuración local en secrets.h)
      - Arduino ESP32 Core: v2.x y v3.x (detección automática de API LEDC PWM)
      - ArduinoJson: v6.x y v7.x
      - Wi-Fi: 2.4 GHz (Estación STA + Respaldo AP no bloqueante)
@@ -40,35 +40,33 @@
 // 1. CONFIGURACIÓN PRINCIPAL (EDITA ESTOS VALORES ANTES DE SUBIR)
 // =========================================================================
 
-// Red Wi-Fi local (OBLIGATORIO: banda 2.4 GHz; el ESP32 clásico no soporta 5 GHz)
-#define WIFI_SSID_STA         "Redmi 12 5G"
-#define WIFI_PASS_STA         "effc2006"
-
-// Red Wi-Fi de respaldo (Modo Punto de Acceso AP si falla la conexión STA)
-#define WIFI_SSID_AP          "WaterTank-ESP32-AP"
-#define WIFI_PASS_AP          "CAMBIAR_CLAVE_AP_MIN_8"  // Mínimo 8 caracteres (WPA2)
-
-// Token de autenticación HTTP para comandos POST (/api/calibration, /api/led, /api/relay).
-// Debe coincidir exactamente con "Token API (ESP32)" en Ajustes de WaterTankMonitor.
-#define API_AUTH_TOKEN        "estanque_esp32_2026"
+#include "secrets.h"
 
 // GPIO del LED integrado de la placa (por defecto LED_BUILTIN o GPIO 2)
-#ifdef LED_BUILTIN
-  #define ONBOARD_LED_PIN     LED_BUILTIN
-#else
-  #define ONBOARD_LED_PIN     2
+#ifndef ONBOARD_LED_PIN
+  #ifdef LED_BUILTIN
+    #define ONBOARD_LED_PIN   LED_BUILTIN
+  #else
+    #define ONBOARD_LED_PIN   2
+  #endif
 #endif
 
 // Polaridad del LED integrado: false = activo en HIGH (normal), true = activo en LOW
+#ifndef ONBOARD_LED_INVERTED
 #define ONBOARD_LED_INVERTED  false
+#endif
 
 // Pines del sensor ultrasónico HC-SR04
 #define HCSR04_TRIG_PIN       18
-#define HCSR04_ECHO_PIN       19  // Usar divisor de voltaje 5V -> 3.3V en ECHO
+#define HCSR04_ECHO_PIN       17  // Usar divisor de voltaje 5V -> 3.3V en ECHO
 
 // Pin y seguridad física del relé de la bomba de agua
+#ifndef PUMP_RELAY_PIN
 #define PUMP_RELAY_PIN               26
+#endif
+#ifndef PUMP_RELAY_ACTIVE_LOW
 #define PUMP_RELAY_ACTIVE_LOW        false
+#endif
 // SEGURIDAD: El accionamiento físico del relé está bloqueado hasta confirmar cableado y carga.
 #define PUMP_RELAY_PHYSICAL_ENABLED  false
 
@@ -85,6 +83,7 @@ static const uint8_t  LED_PWM_RES_BITS        = 8;      // 0..255
 
 // Parámetros físicos y de muestreo del HC-SR04
 static const uint32_t HCSR04_PULSE_TIMEOUT_US = 30000UL; // ~5.1 m máx.
+static const uint32_t HCSR04_PING_GAP_MS      = 65UL;    // Tiempo de reposo entre disparos
 static const uint8_t  HCSR04_SAMPLE_COUNT     = 5;       // Muestras por ciclo para mediana
 static const float    HCSR04_MIN_CM           = 2.0f;    // Rango mínimo HC-SR04
 static const float    HCSR04_MAX_CM           = 400.0f;  // Rango máximo HC-SR04
@@ -158,7 +157,11 @@ static bool         g_pumpRelayActive     = false;
 // Estado Wi-Fi
 static bool         g_apFallbackActive    = false;
 static uint32_t     g_lastWifiCheckMs     = 0;
-static wl_status_t  g_lastWifiStatus      = WL_IDLE_STATUS;
+static bool         g_staWasConnected    = false;
+static IPAddress    g_lastStaIp;
+static bool         g_serialIpAnnounced  = false;
+static uint32_t     g_serialIpPrintedMs  = 0;
+static const uint32_t IP_DISPLAY_MS      = 10000UL;
 
 // =========================================================================
 // 4. UTILIDADES DE SEGURIDAD Y COMPATIBILIDAD ARDUINOJSON (v6 y v7)
@@ -412,14 +415,14 @@ static void sampleHcSr04AndUpdateState() {
       validSamples[validCount++] = d;
     }
     if (i + 1 < HCSR04_SAMPLE_COUNT) {
-      delay(20);
+      delay(HCSR04_PING_GAP_MS);
       server.handleClient();
     }
   }
 
   if (validCount >= 2) {
     sortFloatArray(validSamples, validCount);
-    float medianCm = validSamples[validCount / 2];
+    float medianCm = (validSamples[(validCount - 1) / 2] + validSamples[validCount / 2]) / 2.0f;
     medianCm = roundf(medianCm * 10.0f) / 10.0f;
 
     g_lastDistanceCm     = medianCm;
@@ -444,16 +447,23 @@ static void sampleHcSr04AndUpdateState() {
   }
 
   evaluateAndApplyLedFromSensor();
+  if (g_serialIpAnnounced && (uint32_t)(millis() - g_serialIpPrintedMs) >= IP_DISPLAY_MS) {
+    Serial.printf("[HC-SR04] %s | muestras validas=%u/%u | sin pulso=%u",
+                  sensorHealthToStr(g_sensorHealth), validCount, HCSR04_SAMPLE_COUNT, timeoutCount);
+    if (g_readingValid) {
+      Serial.printf(" | distancia=%.1f cm", g_lastDistanceCm);
+    }
+    Serial.println();
+  }
 }
 
 static void pollSensorPeriodically() {
-  uint32_t now = millis();
-  if ((uint32_t)(now - g_lastSampleCycleMs) >= SENSOR_SAMPLE_MS) {
-    g_lastSampleCycleMs = now;
+  if ((uint32_t)(millis() - g_lastSampleCycleMs) >= SENSOR_SAMPLE_MS) {
     sampleHcSr04AndUpdateState();
+    g_lastSampleCycleMs = millis();
   }
 
-  if (g_readingValid && g_hasEverValidRead && (uint32_t)(now - g_lastValidReadingMs) > READING_STALE_MS) {
+  if (g_readingValid && g_hasEverValidRead && (uint32_t)(millis() - g_lastValidReadingMs) > READING_STALE_MS) {
     g_readingValid = false;
     g_hasWaterPct  = false;
     g_sensorHealth = SENSOR_NO_RESPONSE;
@@ -492,8 +502,6 @@ static void sendJsonError(int httpCode, const char* errorCode, const char* detai
 static void populateSensorTelemetryJson(JsonDocument& doc) {
   bool staConnected = (WiFi.status() == WL_CONNECTED);
   IPAddress activeIp = staConnected ? WiFi.localIP() : WiFi.softAPIP();
-  char ipStr[20];
-  snprintf(ipStr, sizeof(ipStr), "%u.%u.%u.%u", activeIp[0], activeIp[1], activeIp[2], activeIp[3]);
 
   doc["status"]                 = "ok";
   doc["device"]                 = "ESP32-NODE-01";
@@ -543,7 +551,7 @@ static void populateSensorTelemetryJson(JsonDocument& doc) {
   doc["token_configured"]       = isTokenConfigured();
   doc["wifi_connected"]         = staConnected;
   doc["ap_active"]              = g_apFallbackActive;
-  doc["ip"]                     = ipStr;
+  doc["ip"]                     = activeIp.toString();
   doc["rssi"]                   = staConnected ? WiFi.RSSI() : 0;
   doc["uptime_ms"]              = millis();
 }
@@ -578,7 +586,7 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>WaterTankMonitor ESP32</h1>
-    <p class="sub">Diagnóstico directo del sensor HC-SR04 (GPIO 18/19) y calibración NVS</p>
+    <p class="sub">Diagnóstico directo del sensor HC-SR04 (TRIG GPIO18 / ECHO GPIO17) y calibración NVS</p>
 
     <div class="grid">
       <div class="stat"><span class="lbl">Estado Sensor</span><span class="val" id="stSens">-</span></div>
@@ -935,82 +943,63 @@ static void handleNotFound() {
 // =========================================================================
 // 11. GESTIÓN WI-FI NO BLOQUEANTE (2.4 GHz STA + RESPALDO AP)
 // =========================================================================
-static void startFallbackAp() {
-  if (g_apFallbackActive) return;
+static void printAppAddress(const char* network, const IPAddress& ip) {
+  Serial.printf("\n[Wi-Fi] Red: %s\n", network);
+  Serial.printf("[App] IP del ESP32: %s\n", ip.toString().c_str());
+  Serial.printf("[App] Puerto: %u\n", HTTP_SERVER_PORT);
+  Serial.println("[App] Tienes 10 segundos para anotar la IP.\n");
+  g_serialIpAnnounced = true;
+  g_serialIpPrintedMs = millis();
+}
+
+static bool startFallbackAp() {
+  if (g_apFallbackActive) return true;
 
   WiFi.mode(WIFI_AP_STA);
-  bool apOk = (strlen(WIFI_PASS_AP) >= 8)
-    ? WiFi.softAP(WIFI_SSID_AP, WIFI_PASS_AP)
-    : WiFi.softAP(WIFI_SSID_AP);
-
-  if (apOk) {
-    g_apFallbackActive = true;
-    IPAddress apIp = WiFi.softAPIP();
-    Serial.printf("[Wi-Fi] AP de respaldo activo: '%s' | IP AP: %u.%u.%u.%u\n",
-                  WIFI_SSID_AP, apIp[0], apIp[1], apIp[2], apIp[3]);
+  if (!WiFi.softAP(WIFI_SSID_AP, WIFI_PASS_AP)) {
+    Serial.println("[Wi-Fi] No fue posible iniciar el AP de respaldo.");
+    return false;
   }
+
+  g_apFallbackActive = true;
+  printAppAddress(WIFI_SSID_AP, WiFi.softAPIP());
+  return true;
 }
 
 static void initWifiNonBlocking() {
   WiFi.persistent(false);
-  WiFi.disconnect(true);
-  delay(100);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
-
-  Serial.printf("[Wi-Fi] Conectando a red 2.4 GHz: %s\n", WIFI_SSID_STA);
+  Serial.printf("[Wi-Fi] Conectando a %s en 2.4 GHz\n", WIFI_SSID_STA);
   WiFi.begin(WIFI_SSID_STA, WIFI_PASS_STA);
-
-  uint32_t startMs = millis();
-  while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < WIFI_CONNECT_BOOT_MS) {
-    delay(200);
-    Serial.print(".");
-    yield();
-  }
-  Serial.println();
-
-  g_lastWifiStatus  = WiFi.status();
   g_lastWifiCheckMs = millis();
-
-  if (g_lastWifiStatus == WL_CONNECTED) {
-    IPAddress ip = WiFi.localIP();
-    Serial.printf("[Wi-Fi] Conectado. IP real ESP32: %u.%u.%u.%u | RSSI: %d dBm\n",
-                  ip[0], ip[1], ip[2], ip[3], WiFi.RSSI());
-  } else {
-    Serial.println("[Wi-Fi] No se conecto a '" WIFI_SSID_STA "' (verifica que este en 2.4 GHz y clave correcta). Activando AP de respaldo.");
-    startFallbackAp();
-  }
 }
 
 static void maintainWifiConnection() {
   uint32_t now = millis();
-  if ((uint32_t)(now - g_lastWifiCheckMs) < WIFI_RECONNECT_MS) {
-    return;
-  }
-  g_lastWifiCheckMs = now;
 
-  wl_status_t st = WiFi.status();
-  if (st == WL_CONNECTED) {
-    if (g_lastWifiStatus != WL_CONNECTED) {
-      IPAddress ip = WiFi.localIP();
-      Serial.printf("[Wi-Fi] Reconectado a STA. IP real: %u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
-      if (g_apFallbackActive) {
-        WiFi.softAPdisconnect(true);
-        WiFi.mode(WIFI_STA);
-        g_apFallbackActive = false;
-      }
+  if (WiFi.status() == WL_CONNECTED) {
+    IPAddress ip = WiFi.localIP();
+    if (!g_staWasConnected || ip != g_lastStaIp) {
+      printAppAddress(WIFI_SSID_STA, ip);
+      g_lastStaIp = ip;
     }
-    g_lastWifiStatus = st;
+    g_staWasConnected = true;
+    g_lastWifiCheckMs = now;
     return;
   }
 
-  g_lastWifiStatus = st;
-  startFallbackAp();
-  if (st != WL_IDLE_STATUS) {
-    WiFi.disconnect(false);
-    delay(50);
-    WiFi.begin(WIFI_SSID_STA, WIFI_PASS_STA);
+  if (g_staWasConnected) {
+    Serial.println("[Wi-Fi] Se perdio la conexion con el hotspot.");
+    g_staWasConnected = false;
+  }
+
+  uint32_t retryDelayMs = g_apFallbackActive ? WIFI_RECONNECT_MS : WIFI_CONNECT_BOOT_MS;
+  if ((uint32_t)(now - g_lastWifiCheckMs) >= retryDelayMs) {
+    g_lastWifiCheckMs = now;
+    startFallbackAp();
+    WiFi.reconnect();
   }
 }
 
@@ -1032,7 +1021,7 @@ void setup() {
   delay(100);
   Serial.println("\n==================================================");
   Serial.println("  WaterTankMonitor - ESP32 Dev Module (HC-SR04)   ");
-  Serial.println("  Sensor Real GPIO 18/19 | LED PWM GPIO 2         ");
+  Serial.printf("  HC-SR04: TRIG GPIO%d / ECHO GPIO%d\n", HCSR04_TRIG_PIN, HCSR04_ECHO_PIN);
   Serial.println("==================================================");
 
   // 3. Cargar calibración persistente desde memoria NVS
@@ -1047,10 +1036,7 @@ void setup() {
     Serial.println("[SEGURIDAD] AVISO: Reemplaza API_AUTH_TOKEN antes de desplegar.");
   }
 
-  // 5. Conectar Wi-Fi 2.4 GHz
-  initWifiNonBlocking();
-
-  // 6. Registrar cabeceras HTTP y rutas REST
+  // 5. Registrar cabeceras HTTP y rutas REST
   server.collectHeaders(COLLECTED_HEADERS, sizeof(COLLECTED_HEADERS) / sizeof(COLLECTED_HEADERS[0]));
 
   server.on("/",                HTTP_GET,     handleRootPage);
@@ -1068,16 +1054,17 @@ void setup() {
   server.on("/api/relay",       HTTP_OPTIONS, handleOptionsPreflight);
   server.onNotFound(handleNotFound);
 
+  initWifiNonBlocking();
   server.begin();
   Serial.printf("[HTTP] Servidor REST activo en puerto %u\n", HTTP_SERVER_PORT);
 
-  // 7. Primera lectura real al iniciar
+  // 6. Primera lectura real al iniciar
   sampleHcSr04AndUpdateState();
   g_lastSampleCycleMs = millis();
 }
 
 void loop() {
   server.handleClient();
-  pollSensorPeriodically();
   maintainWifiConnection();
+  pollSensorPeriodically();
 }
