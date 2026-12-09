@@ -7,7 +7,7 @@
      - Placa: ESP32 Dev Module (ESP32 clásico)
      - Sensor Ultrasónico HC-SR04:
          * TRIG = GPIO 18 (salida)
-         * ECHO = GPIO 19 (entrada - OBLIGATORIO divisor resistivo 5V -> 3.3V)
+         * ECHO = GPIO 17 (entrada - OBLIGATORIO divisor resistivo 5V -> 3.3V)
          * VCC  = 5V
          * GND  = GND común
      - LED Integrado: GPIO 2 (o LED_BUILTIN) con PWM real (0% / 30% / 100%)
@@ -64,7 +64,7 @@
 
 // Pines del sensor ultrasónico HC-SR04
 #define HCSR04_TRIG_PIN       18
-#define HCSR04_ECHO_PIN       19  // Usar divisor de voltaje 5V -> 3.3V en ECHO
+#define HCSR04_ECHO_PIN       17  // Usar divisor de voltaje 5V -> 3.3V en ECHO
 
 // Pin y seguridad física del relé de la bomba de agua
 #define PUMP_RELAY_PIN               26
@@ -88,8 +88,8 @@ static const uint32_t HCSR04_PULSE_TIMEOUT_US = 30000UL; // ~5.1 m máx.
 static const uint8_t  HCSR04_SAMPLE_COUNT     = 5;       // Muestras por ciclo para mediana
 static const float    HCSR04_MIN_CM           = 2.0f;    // Rango mínimo HC-SR04
 static const float    HCSR04_MAX_CM           = 400.0f;  // Rango máximo HC-SR04
-static const uint32_t SENSOR_SAMPLE_MS        = 1500UL;  // Muestreo cada 1.5 s
-static const uint32_t READING_STALE_MS        = 10000UL; // Invalidar si supera 10 s sin lectura válida
+static const uint32_t SENSOR_SAMPLE_MS        = 2000UL; // Una medición cada 2 s
+static const uint32_t READING_STALE_MS        = 2 * SENSOR_SAMPLE_MS;
 
 // Límites válidos para calibración de estanque (cm desde el sensor superior)
 static const float    CAL_MAX_DISTANCE_CM     = 600.0f;
@@ -383,7 +383,8 @@ static float readSingleHcSr04Cm(bool& timedOut) {
     return -1.0f;
   }
   timedOut = false;
-  return ((float)durationUs * 0.0343f) * 0.5f;
+  float distanceCm = ((float)durationUs * 0.0343f) * 0.5f;
+  return distanceCm;
 }
 
 static void sortFloatArray(float* arr, uint8_t count) {
@@ -412,7 +413,7 @@ static void sampleHcSr04AndUpdateState() {
       validSamples[validCount++] = d;
     }
     if (i + 1 < HCSR04_SAMPLE_COUNT) {
-      delay(20);
+      delay(65);
       server.handleClient();
     }
   }
@@ -423,6 +424,7 @@ static void sampleHcSr04AndUpdateState() {
     medianCm = roundf(medianCm * 10.0f) / 10.0f;
 
     g_lastDistanceCm     = medianCm;
+    Serial.printf("[HC-SR04] Distancia: %.1f cm\n", medianCm);
     g_readingValid       = true;
     g_hasEverValidRead   = true;
     g_lastValidReadingMs = millis();
@@ -441,6 +443,7 @@ static void sampleHcSr04AndUpdateState() {
     g_hasWaterPct  = false;
     g_lastWaterPct = 0.0f;
     g_sensorHealth = (timeoutCount >= HCSR04_SAMPLE_COUNT - 1) ? SENSOR_NO_RESPONSE : SENSOR_INVALID;
+    Serial.printf("[HC-SR04] Sin lectura (%s)\n", sensorHealthToStr(g_sensorHealth));
   }
 
   evaluateAndApplyLedFromSensor();
@@ -453,7 +456,7 @@ static void pollSensorPeriodically() {
     sampleHcSr04AndUpdateState();
   }
 
-  if (g_readingValid && g_hasEverValidRead && (uint32_t)(now - g_lastValidReadingMs) > READING_STALE_MS) {
+  if (g_readingValid && g_hasEverValidRead && (uint32_t)(millis() - g_lastValidReadingMs) > READING_STALE_MS) {
     g_readingValid = false;
     g_hasWaterPct  = false;
     g_sensorHealth = SENSOR_NO_RESPONSE;
@@ -578,7 +581,7 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>WaterTankMonitor ESP32</h1>
-    <p class="sub">Diagnóstico directo del sensor HC-SR04 (GPIO 18/19) y calibración NVS</p>
+    <p class="sub">Diagnóstico directo del sensor HC-SR04 (GPIO 18/17) y calibración NVS</p>
 
     <div class="grid">
       <div class="stat"><span class="lbl">Estado Sensor</span><span class="val" id="stSens">-</span></div>
@@ -622,7 +625,7 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
         const d = await r.json();
         document.getElementById('stSens').textContent = (d.sensor_status || '-').toUpperCase();
         document.getElementById('stDist').textContent = (d.distance_cm !== null && d.distance_cm !== undefined) ? (d.distance_cm + ' cm') : 'SIN DATOS';
-        document.getElementById('stPct').textContent = (d.water_level_pct !== null && d.water_level_pct !== undefined) ? (d.water_level_pct + '%') : 'SIN CALIBRAR';
+        document.getElementById('stPct').textContent = (d.water_level_pct !== null && d.water_level_pct !== undefined) ? (d.water_level_pct + '%') : (d.calibrated ? 'SIN LECTURA' : 'SIN CALIBRAR');
         document.getElementById('stPwm').textContent = d.duty_pct + '% (' + (d.alert_level || 'off').toUpperCase() + ')';
         document.getElementById('stCal').textContent = d.calibrated ? (d.full_distance_cm + '-' + d.empty_distance_cm + 'cm') : 'NO CALIBRADO';
         document.getElementById('stIp').textContent = d.ip || '-';
@@ -667,7 +670,7 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     }
 
     refreshStatus();
-    setInterval(refreshStatus, 2500);
+    setInterval(refreshStatus, 2000);
   </script>
 </body>
 </html>)rawliteral";
@@ -1032,7 +1035,7 @@ void setup() {
   delay(100);
   Serial.println("\n==================================================");
   Serial.println("  WaterTankMonitor - ESP32 Dev Module (HC-SR04)   ");
-  Serial.println("  Sensor Real GPIO 18/19 | LED PWM GPIO 2         ");
+  Serial.println("  Sensor Real GPIO 18/17 | LED PWM GPIO 2         ");
   Serial.println("==================================================");
 
   // 3. Cargar calibración persistente desde memoria NVS
